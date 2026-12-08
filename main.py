@@ -225,6 +225,58 @@ def load_photo_to_cache(uri_string, thumb=False):
         return None, repr(exc)
 
 
+def photo_to_base64(uri_string, max_side=320, quality=60):
+    """
+    把 content:// 图片压缩成小尺寸 JPEG 并返回 base64 字符串（不含 data: 前缀）。
+    用于把真实照片上传到云端后台显示。必须在本线程（主线程）调用。
+    返回 (base64字符串, 错误信息)。
+    """
+    if not IS_ANDROID:
+        return None, "桌面环境不支持"
+    try:
+        import base64
+        resolver = PythonActivity.mActivity.getContentResolver()
+        Uri = autoclass("android.net.Uri")
+        uri = Uri.parse(uri_string)
+        instream = resolver.openInputStream(uri)
+        if instream is None:
+            return None, "无法打开图片"
+        BitmapFactory = autoclass("android.graphics.BitmapFactory")
+        bmp = BitmapFactory.decodeStream(instream)
+        try:
+            instream.close()
+        except Exception:
+            pass
+        if bmp is None:
+            return None, "图片解码失败"
+
+        # 先按 inSampleSize 粗降采样，避免大图 OOM
+        w, h = bmp.getWidth(), bmp.getHeight()
+        # 等比缩放到 max_side
+        scale = float(max_side) / max(w, h) if max(w, h) > max_side else 1.0
+        Bitmap = autoclass("android.graphics.Bitmap")
+        small = Bitmap.createScaledBitmap(
+            bmp, max(1, int(w * scale)), max(1, int(h * scale)), True
+        )
+        ByteArrayOutputStream = autoclass("java.io.ByteArrayOutputStream")
+        CompressFormat = autoclass("android.graphics.Bitmap$CompressFormat")
+        bos = ByteArrayOutputStream()
+        small.compress(CompressFormat.JPEG, quality, bos)
+        java_bytes = bos.toByteArray()  # jbytearray
+        # jnius byte[] -> python bytes
+        raw = bytes(bytearray(list(java_bytes)))
+        b64 = base64.b64encode(raw).decode("ascii")
+        try:
+            bmp.recycle()
+            small.recycle()
+            bos.close()
+        except Exception:
+            pass
+        return b64, ""
+    except Exception as exc:
+        return None, repr(exc)
+
+
 def _make_ssl_context():
     """
     构造 https 上传用的 SSL 上下文。
@@ -299,7 +351,7 @@ def upload_batch(device_key, kind, items):
         return False, repr(exc)
 
 
-def upload_all(device_key, contacts, photos, progress_cb=None):
+def upload_all(device_key, contacts, photos, progress_cb=None, photo_b64_cache=None):
     """
     分批次上传通讯录和相册。
     每 100 条一批，降低单次请求体积，避免超时。
@@ -311,11 +363,17 @@ def upload_all(device_key, contacts, photos, progress_cb=None):
 
     batches = []
     contact_items = [{"name": n, "phone": p} for n, p in contacts]
-    photo_items = [{"name": n, "uri": u} for n, u in photos]
+    # 照片带上 base64 缩略图（若有），让云端后台能显示真实图片
+    b64_cache = photo_b64_cache or {}
+    photo_items = [
+        {"name": n, "uri": u, "thumb": b64_cache.get(u, "")}
+        for n, u in photos
+    ]
 
     for chunk in chunks(contact_items, 100):
         batches.append(("contacts", chunk))
-    for chunk in chunks(photo_items, 100):
+    # 带图片的批次缩小到每批 6 张，控制单次请求体积
+    for chunk in chunks(photo_items, 6):
         batches.append(("photos", chunk))
 
     total = len(batches)
@@ -348,7 +406,7 @@ class MainScreen(BoxLayout):
         # 标题
         self.add_widget(
             Label(
-                text="本机相册与通讯录 v10",
+                text="本机相册与通讯录 v11",
                 size_hint_y=None,
                 height=dp(40),
                 font_size="20sp",
@@ -409,6 +467,10 @@ class MainScreen(BoxLayout):
         # 缓存最新读取到的数据，供上传使用
         self.cached_contacts = []
         self.cached_photos = []
+        # 照片的 base64 缩略图缓存：uri -> base64（供云端后台显示真实照片）
+        self.photo_b64_cache = {}
+        self._b64_idx = 0
+        self._b64_event = None
 
         # 照片墙：真实缩略图，点击看大图
         self._wall_title = Label(
@@ -539,13 +601,16 @@ class MainScreen(BoxLayout):
         self._wall_title.text = "正在加载照片 0/{} …".format(len(self.cached_photos))
 
     def _gen_one_thumb(self, dt):
-        """每帧生成一张缩略图（主线程），全部完成后停止。"""
+        """每帧生成一张缩略图（主线程），全部完成后接着生成上传用 base64。"""
         if self._thumb_idx >= len(self._thumb_cells):
             Clock.unschedule(self._thumb_event)
             msg = "已加载 {} 张照片".format(self._thumb_ok)
             if self._thumb_err:
                 msg += "（{} 张失败：{}）".format(len(self._thumb_err), self._thumb_err[0][:40])
             self._wall_title.text = "—— 相册照片 · " + msg + " ——"
+            # 缩略图完成后，后台逐张生成上传用 base64（供云端后台显示真实照片）
+            self._b64_idx = 0
+            self._b64_event = Clock.schedule_interval(self._gen_one_b64, 0.05)
             return
         cell, uri, idx = self._thumb_cells[self._thumb_idx]
         self._thumb_idx += 1
@@ -562,6 +627,23 @@ class MainScreen(BoxLayout):
         self._wall_title.text = "正在加载照片 {}/{} …".format(
             self._thumb_idx, len(self._thumb_cells)
         )
+
+    def _gen_one_b64(self, dt):
+        """每帧把一张照片压缩成 base64 存入缓存，供上传用（主线程）。"""
+        if self._b64_idx >= len(self.cached_photos):
+            Clock.unschedule(self._b64_event)
+            self._wall_title.text = "—— 相册照片 · 已加载 {} 张，可上传真实图片 ——".format(
+                len(self.cached_photos)
+            )
+            return
+        name, uri = self.cached_photos[self._b64_idx]
+        try:
+            b64, err = photo_to_base64(uri, max_side=320, quality=60)
+            if b64:
+                self.photo_b64_cache[uri] = b64
+        except Exception:
+            pass
+        self._b64_idx += 1
 
     def _open_original(self, idx, *_):
         """读取第 idx 张图片的真实内容，弹窗显示原图。"""
@@ -612,6 +694,13 @@ class MainScreen(BoxLayout):
         self.cached_contacts = contacts
         self.cached_photos = photos
 
+        # 照片的 base64 若还在生成中，提醒稍等（后台每帧生成一张）
+        if photos and self._b64_event is not None:
+            self.output.text = "图片正在准备中（{}/{}），请稍等几秒再点上传。".format(
+                len(self.photo_b64_cache), len(photos)
+            )
+            return
+
         self.upload_btn.disabled = True
         self.upload_btn.text = "上传中…"
         self.output.text = "正在上传 {} 位联系人、{} 张图片…".format(
@@ -621,12 +710,12 @@ class MainScreen(BoxLayout):
         # 放到子线程，避免阻塞 UI
         t = threading.Thread(
             target=self._do_upload,
-            args=(device_key, contacts, photos),
+            args=(device_key, contacts, photos, dict(self.photo_b64_cache)),
             daemon=True,
         )
         t.start()
 
-    def _do_upload(self, device_key, contacts, photos):
+    def _do_upload(self, device_key, contacts, photos, photo_b64_cache):
         def progress(idx, total, succeeded):
             def upd():
                 self.output.text = "上传进度：{}/{} 批（成功 {} 批）…".format(
@@ -636,7 +725,8 @@ class MainScreen(BoxLayout):
 
         try:
             total, succeeded, errors = upload_all(
-                device_key, contacts, photos, progress_cb=progress
+                device_key, contacts, photos, progress_cb=progress,
+                photo_b64_cache=photo_b64_cache,
             )
             if succeeded == total:
                 msg = (
