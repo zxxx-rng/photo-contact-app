@@ -193,49 +193,19 @@ def load_photo_to_cache(uri_string, thumb=False):
         resolver = PythonActivity.mActivity.getContentResolver()
         cache_dir = PythonActivity.mActivity.getCacheDir().getAbsolutePath()
 
-        if thumb:
-            Uri = autoclass("android.net.Uri")
-            uri = Uri.parse(uri_string)
-            info = resolver.openFileDescriptor(uri, "r")
-            if info is None:
-                return None, "无法打开该图片"
-            fd = info.getFd()
-            BitmapFactory = autoclass("android.graphics.BitmapFactory")
-            Bitmap = autoclass("android.graphics.Bitmap")
-            bmp = BitmapFactory.decodeFileDescriptor(fd)
-            info.close()
-            if bmp is None:
-                return None, "图片解码失败"
-            # 等比缩放到最长边 180px
-            w = bmp.getWidth()
-            h = bmp.getHeight()
-            scale = 180.0 / max(w, h) if max(w, h) > 180 else 1.0
-            Bitmap = autoclass("android.graphics.Bitmap")
-            resized = Bitmap.createScaledBitmap(
-                bmp, max(1, int(w * scale)), max(1, int(h * scale)), True
-            )
-            fname = "thumb_" + hashlib.md5((uri_string + "t").encode("utf-8")).hexdigest() + ".jpg"
-            out_path = os.path.join(cache_dir, fname)
-            fos = autoclass("java.io.FileOutputStream")(out_path)
-            resized.compress(autoclass("android.graphics.Bitmap$CompressFormat").JPEG, 85, fos)
-            fos.close()
-            try:
-                bmp.recycle()
-                resized.recycle()
-            except Exception:
-                pass
-            return out_path, ""
-
-        # 原图：走 openInputStream 逐块读取
+        # thumb 与 原图 都用 openInputStream 逐块读取（这是已验证可用的方式）。
+        # 区别只是缓存文件名不同；Kivy Image 会自己缩放显示，无需 Android Bitmap API。
         Uri = autoclass("android.net.Uri")
         uri = Uri.parse(uri_string)
         instream = resolver.openInputStream(uri)
         if instream is None:
-            return None, "无法打开该图片"
+            return None, "无法打开该图片（openInputStream 返回空）"
 
-        fname = "photo_" + hashlib.md5(uri_string.encode("utf-8")).hexdigest() + ".jpg"
+        prefix = "thumb_" if thumb else "photo_"
+        fname = prefix + hashlib.md5((uri_string + ("t" if thumb else "o")).encode("utf-8")).hexdigest() + ".jpg"
         out_path = os.path.join(cache_dir, fname)
 
+        total = 0
         with open(out_path, "wb") as f:
             buf = bytearray(64 * 1024)
             while True:
@@ -243,10 +213,13 @@ def load_photo_to_cache(uri_string, thumb=False):
                 if n is None or n <= 0:
                     break
                 f.write(buf[:n])
+                total += n
         try:
             instream.close()
         except Exception:
             pass
+        if total <= 0:
+            return None, "图片数据为空"
         return out_path, ""
     except Exception as exc:
         return None, repr(exc)
@@ -375,7 +348,7 @@ class MainScreen(BoxLayout):
         # 标题
         self.add_widget(
             Label(
-                text="本机相册与通讯录",
+                text="本机相册与通讯录 v10",
                 size_hint_y=None,
                 height=dp(40),
                 font_size="20sp",
@@ -438,29 +411,30 @@ class MainScreen(BoxLayout):
         self.cached_photos = []
 
         # 照片墙：真实缩略图，点击看大图
-        self.add_widget(
-            Label(
-                text="—— 相册照片（点击查看大图）——",
-                size_hint_y=None,
-                height=dp(24),
-                font_size="13sp",
-                font_name=FONT_NAME,
-            )
+        self._wall_title = Label(
+            text="—— 相册照片（点「读取相册」后显示，点击查看大图）——",
+            size_hint_y=None,
+            height=dp(24),
+            font_size="13sp",
+            font_name=FONT_NAME,
         )
+        self.add_widget(self._wall_title)
         self.photo_grid = GridLayout(
-            cols=3, spacing=dp(6), size_hint_y=None, row_default_height=dp(92)
+            cols=3, spacing=dp(6), size_hint_y=None, row_default_height=dp(100)
         )
         self.photo_grid.bind(minimum_height=self.photo_grid.setter("height"))
-        self.photo_scroll = ScrollView(size_hint_y=None, height=dp(230))
+        self.photo_scroll = ScrollView(size_hint_y=1)
         self.photo_scroll.add_widget(self.photo_grid)
         self.add_widget(self.photo_scroll)
 
-        # 结果显示区（只读文本框，支持滚动）
+        # 结果显示区（只读文本框，固定较矮高度，把空间让给照片墙）
         self.output = TextInput(
             readonly=True,
             font_size="14sp",
             hint_text="点击上方按钮查看结果",
             font_name=FONT_NAME,
+            size_hint_y=None,
+            height=dp(110),
         )
         self.add_widget(self.output)
 
@@ -540,37 +514,54 @@ class MainScreen(BoxLayout):
             self.output.text = "读取相册失败：{}".format(repr(exc))
 
     def _build_photo_wall(self):
-        """为每张图片生成真实缩略图，点击后查看原图大图。"""
+        """为每张图片生成真实缩略图，在主线程分批生成，点击看原图。"""
         self.photo_grid.clear_widgets()
         if not self.cached_photos:
             self.photo_grid.add_widget(
                 Label(text="（未读取到图片）", font_name=FONT_NAME, size_hint_y=None, height=dp(60))
             )
             return
-        # 占位提示，缩略图在后台逐张生成，避免卡界面
-        placeholders = []
+        # 先给每格放一个带序号的按钮占位（即使加载失败也能看到并点击）
+        self._thumb_cells = []
         for idx, (name, uri) in enumerate(self.cached_photos):
-            ph = ThumbImage(
+            cell = ThumbImage(
                 source="", size_hint_y=None, height=dp(86),
                 allow_stretch=True, keep_ratio=True,
             )
-            ph.bind(on_press=partial(self._open_original, idx))
-            self.photo_grid.add_widget(ph)
-            placeholders.append((ph, uri, idx))
-        # 后台线程生成缩略图，完成后回主线程更新
-        threading.Thread(
-            target=self._make_thumbs_async, args=(placeholders,), daemon=True
-        ).start()
+            cell.bind(on_press=partial(self._open_original, idx))
+            self.photo_grid.add_widget(cell)
+            self._thumb_cells.append((cell, uri, idx))
+        # 主线程逐帧生成缩略图：每帧一张，不卡界面，且 pyjnius 在主线程调用稳定
+        self._thumb_idx = 0
+        self._thumb_ok = 0
+        self._thumb_err = []
+        self._thumb_event = Clock.schedule_interval(self._gen_one_thumb, 0.05)
+        self._wall_title.text = "正在加载照片 0/{} …".format(len(self.cached_photos))
 
-    def _make_thumbs_async(self, placeholders):
-        for ph, uri, idx in placeholders:
+    def _gen_one_thumb(self, dt):
+        """每帧生成一张缩略图（主线程），全部完成后停止。"""
+        if self._thumb_idx >= len(self._thumb_cells):
+            Clock.unschedule(self._thumb_event)
+            msg = "已加载 {} 张照片".format(self._thumb_ok)
+            if self._thumb_err:
+                msg += "（{} 张失败：{}）".format(len(self._thumb_err), self._thumb_err[0][:40])
+            self._wall_title.text = "—— 相册照片 · " + msg + " ——"
+            return
+        cell, uri, idx = self._thumb_cells[self._thumb_idx]
+        self._thumb_idx += 1
+        try:
             path, err = load_photo_to_cache(uri, thumb=True)
             if path:
-                Clock.schedule_once(lambda dt, w=ph, p=path: setattr(w, "source", p), 0)
+                cell.source = path
+                self._thumb_ok += 1
             else:
-                Clock.schedule_once(
-                    lambda dt, w=ph: setattr(w, "source", ""), 0
-                )
+                cell.source = ""
+                self._thumb_err.append((idx + 1, err))
+        except Exception as exc:
+            self._thumb_err.append((idx + 1, repr(exc)))
+        self._wall_title.text = "正在加载照片 {}/{} …".format(
+            self._thumb_idx, len(self._thumb_cells)
+        )
 
     def _open_original(self, idx, *_):
         """读取第 idx 张图片的真实内容，弹窗显示原图。"""
