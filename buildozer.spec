@@ -10,6 +10,8 @@ package.domain = org.example
 # 源码目录与包含的文件类型
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,ttf,otf
+# 中文字体文件（simhei.ttf）需显式列入，否则不会打进 apk
+source.include_files = simhei.ttf
 
 # 版本
 version = 0.1.0
