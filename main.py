@@ -23,9 +23,14 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
+from kivy.uix.image import Image
+from kivy.uix.popup import Popup
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.scrollview import ScrollView
 from kivy.utils import platform
 from kivy.metrics import dp
 from kivy.core.text import LabelBase
+from functools import partial
 
 # 判断运行环境是否为 Android
 IS_ANDROID = (platform == "android")
@@ -164,6 +169,44 @@ def read_photos():
         finally:
             cursor.close()
     return result
+
+
+def load_photo_to_cache(uri_string):
+    """
+    把一张 content:// 图片读取到 App 私有缓存目录，返回本地文件路径。
+    这样 Kivy 的 Image 才能显示（它无法直接打开 content:// URI）。
+    返回 (路径, 错误信息)；成功时错误信息为空。
+    """
+    if not IS_ANDROID:
+        return None, "桌面环境不支持查看真实图片"
+    try:
+        Uri = autoclass("android.net.Uri")
+        uri = Uri.parse(uri_string)
+        resolver = PythonActivity.mActivity.getContentResolver()
+        instream = resolver.openInputStream(uri)
+        if instream is None:
+            return None, "无法打开该图片"
+
+        # 用图片 id 或 uri 哈希做文件名，避免冲突
+        import hashlib
+        fname = "photo_" + hashlib.md5(uri_string.encode("utf-8")).hexdigest() + ".jpg"
+        cache_dir = PythonActivity.mActivity.getCacheDir().getAbsolutePath()
+        out_path = os.path.join(cache_dir, fname)
+
+        with open(out_path, "wb") as f:
+            buf = bytearray(64 * 1024)
+            while True:
+                n = instream.read(buf)
+                if n is None or n <= 0:
+                    break
+                f.write(buf[:n])
+        try:
+            instream.close()
+        except Exception:
+            pass
+        return out_path, ""
+    except Exception as exc:
+        return None, repr(exc)
 
 
 def _make_ssl_context():
@@ -351,6 +394,15 @@ class MainScreen(BoxLayout):
         self.cached_contacts = []
         self.cached_photos = []
 
+        # 照片墙：点击缩略图查看真实原图
+        self.photo_grid = GridLayout(
+            cols=4, spacing=dp(6), size_hint_y=None, row_default_height=dp(64)
+        )
+        self.photo_grid.bind(minimum_height=self.photo_grid.setter("height"))
+        self.photo_scroll = ScrollView(size_hint_y=None, height=dp(140))
+        self.photo_scroll.add_widget(self.photo_grid)
+        self.add_widget(self.photo_scroll)
+
         # 结果显示区（只读文本框，支持滚动）
         self.output = TextInput(
             readonly=True,
@@ -429,10 +481,46 @@ class MainScreen(BoxLayout):
                 "{}. {}\n   {}".format(i, name, path)
                 for i, (name, path) in enumerate(items, 1)
             ]
-            lines.append("\n数据已就绪，可点击「上传到云端」。")
+            lines.append("\n点下方缩略图可查看真实原图（仅本机查看，不上传）。")
             self.output.text = "\n".join(lines)
+            self._build_photo_wall()
         except Exception as exc:
             self.output.text = "读取相册失败：{}".format(repr(exc))
+
+    def _build_photo_wall(self):
+        """为每张图片生成一个缩略图按钮，点击后查看原图。"""
+        self.photo_grid.clear_widgets()
+        for idx, (name, uri) in enumerate(self.cached_photos):
+            btn = Button(
+                text="图{}".format(idx + 1),
+                font_name=FONT_NAME,
+                size_hint_y=None,
+                height=dp(56),
+            )
+            btn.bind(on_press=partial(self._open_original, idx))
+            self.photo_grid.add_widget(btn)
+
+    def _open_original(self, idx, *_):
+        """读取第 idx 张图片的真实内容，弹窗显示原图。"""
+        if idx < 0 or idx >= len(self.cached_photos):
+            return
+        name, uri = self.cached_photos[idx]
+        self.output.text = "正在打开第 {} 张原图…".format(idx + 1)
+        local_path, err = load_photo_to_cache(uri)
+        if not local_path:
+            self.output.text = "打开图片失败：{}".format(err)
+            return
+        try:
+            img = Image(source=local_path)
+            popup = Popup(
+                title=name or "照片",
+                content=img,
+                size_hint=(0.9, 0.9),
+            )
+            popup.open()
+            self.output.text = "已打开原图：{}\n（仅在本机查看，未上传）".format(name)
+        except Exception as exc:
+            self.output.text = "显示图片失败：{}".format(repr(exc))
 
     # ---------- 上传到云端 ----------
     def on_upload(self):
