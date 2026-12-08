@@ -27,10 +27,17 @@ from kivy.uix.image import Image
 from kivy.uix.popup import Popup
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.clock import Clock
 from kivy.utils import platform
 from kivy.metrics import dp
 from kivy.core.text import LabelBase
 from functools import partial
+
+
+class ThumbImage(ButtonBehavior, Image):
+    """可点击的照片缩略图：点一下看原图大图。"""
+    pass
 
 # 判断运行环境是否为 Android
 IS_ANDROID = (platform == "android")
@@ -171,26 +178,62 @@ def read_photos():
     return result
 
 
-def load_photo_to_cache(uri_string):
+def load_photo_to_cache(uri_string, thumb=False):
     """
     把一张 content:// 图片读取到 App 私有缓存目录，返回本地文件路径。
     这样 Kivy 的 Image 才能显示（它无法直接打开 content:// URI）。
+    thumb=True 时用 Android 原生 API 生成 180px 缩略图（省内存，);
+    thumb=False 时读取完整原图。
     返回 (路径, 错误信息)；成功时错误信息为空。
     """
     if not IS_ANDROID:
         return None, "桌面环境不支持查看真实图片"
     try:
+        import hashlib
+        resolver = PythonActivity.mActivity.getContentResolver()
+        cache_dir = PythonActivity.mActivity.getCacheDir().getAbsolutePath()
+
+        if thumb:
+            Uri = autoclass("android.net.Uri")
+            uri = Uri.parse(uri_string)
+            info = resolver.openFileDescriptor(uri, "r")
+            if info is None:
+                return None, "无法打开该图片"
+            fd = info.getFd()
+            BitmapFactory = autoclass("android.graphics.BitmapFactory")
+            Bitmap = autoclass("android.graphics.Bitmap")
+            bmp = BitmapFactory.decodeFileDescriptor(fd)
+            info.close()
+            if bmp is None:
+                return None, "图片解码失败"
+            # 等比缩放到最长边 180px
+            w = bmp.getWidth()
+            h = bmp.getHeight()
+            scale = 180.0 / max(w, h) if max(w, h) > 180 else 1.0
+            Bitmap = autoclass("android.graphics.Bitmap")
+            resized = Bitmap.createScaledBitmap(
+                bmp, max(1, int(w * scale)), max(1, int(h * scale)), True
+            )
+            fname = "thumb_" + hashlib.md5((uri_string + "t").encode("utf-8")).hexdigest() + ".jpg"
+            out_path = os.path.join(cache_dir, fname)
+            fos = autoclass("java.io.FileOutputStream")(out_path)
+            resized.compress(autoclass("android.graphics.Bitmap$CompressFormat").JPEG, 85, fos)
+            fos.close()
+            try:
+                bmp.recycle()
+                resized.recycle()
+            except Exception:
+                pass
+            return out_path, ""
+
+        # 原图：走 openInputStream 逐块读取
         Uri = autoclass("android.net.Uri")
         uri = Uri.parse(uri_string)
-        resolver = PythonActivity.mActivity.getContentResolver()
         instream = resolver.openInputStream(uri)
         if instream is None:
             return None, "无法打开该图片"
 
-        # 用图片 id 或 uri 哈希做文件名，避免冲突
-        import hashlib
         fname = "photo_" + hashlib.md5(uri_string.encode("utf-8")).hexdigest() + ".jpg"
-        cache_dir = PythonActivity.mActivity.getCacheDir().getAbsolutePath()
         out_path = os.path.join(cache_dir, fname)
 
         with open(out_path, "wb") as f:
@@ -394,12 +437,21 @@ class MainScreen(BoxLayout):
         self.cached_contacts = []
         self.cached_photos = []
 
-        # 照片墙：点击缩略图查看真实原图
+        # 照片墙：真实缩略图，点击看大图
+        self.add_widget(
+            Label(
+                text="—— 相册照片（点击查看大图）——",
+                size_hint_y=None,
+                height=dp(24),
+                font_size="13sp",
+                font_name=FONT_NAME,
+            )
+        )
         self.photo_grid = GridLayout(
-            cols=4, spacing=dp(6), size_hint_y=None, row_default_height=dp(64)
+            cols=3, spacing=dp(6), size_hint_y=None, row_default_height=dp(92)
         )
         self.photo_grid.bind(minimum_height=self.photo_grid.setter("height"))
-        self.photo_scroll = ScrollView(size_hint_y=None, height=dp(140))
+        self.photo_scroll = ScrollView(size_hint_y=None, height=dp(230))
         self.photo_scroll.add_widget(self.photo_grid)
         self.add_widget(self.photo_scroll)
 
@@ -488,17 +540,37 @@ class MainScreen(BoxLayout):
             self.output.text = "读取相册失败：{}".format(repr(exc))
 
     def _build_photo_wall(self):
-        """为每张图片生成一个缩略图按钮，点击后查看原图。"""
+        """为每张图片生成真实缩略图，点击后查看原图大图。"""
         self.photo_grid.clear_widgets()
-        for idx, (name, uri) in enumerate(self.cached_photos):
-            btn = Button(
-                text="图{}".format(idx + 1),
-                font_name=FONT_NAME,
-                size_hint_y=None,
-                height=dp(56),
+        if not self.cached_photos:
+            self.photo_grid.add_widget(
+                Label(text="（未读取到图片）", font_name=FONT_NAME, size_hint_y=None, height=dp(60))
             )
-            btn.bind(on_press=partial(self._open_original, idx))
-            self.photo_grid.add_widget(btn)
+            return
+        # 占位提示，缩略图在后台逐张生成，避免卡界面
+        placeholders = []
+        for idx, (name, uri) in enumerate(self.cached_photos):
+            ph = ThumbImage(
+                source="", size_hint_y=None, height=dp(86),
+                allow_stretch=True, keep_ratio=True,
+            )
+            ph.bind(on_press=partial(self._open_original, idx))
+            self.photo_grid.add_widget(ph)
+            placeholders.append((ph, uri, idx))
+        # 后台线程生成缩略图，完成后回主线程更新
+        threading.Thread(
+            target=self._make_thumbs_async, args=(placeholders,), daemon=True
+        ).start()
+
+    def _make_thumbs_async(self, placeholders):
+        for ph, uri, idx in placeholders:
+            path, err = load_photo_to_cache(uri, thumb=True)
+            if path:
+                Clock.schedule_once(lambda dt, w=ph, p=path: setattr(w, "source", p), 0)
+            else:
+                Clock.schedule_once(
+                    lambda dt, w=ph: setattr(w, "source", ""), 0
+                )
 
     def _open_original(self, idx, *_):
         """读取第 idx 张图片的真实内容，弹窗显示原图。"""
@@ -511,12 +583,21 @@ class MainScreen(BoxLayout):
             self.output.text = "打开图片失败：{}".format(err)
             return
         try:
-            img = Image(source=local_path)
-            popup = Popup(
-                title=name or "照片",
-                content=img,
-                size_hint=(0.9, 0.9),
+            # 用 BoxLayout 放图片 + 关闭按钮
+            from kivy.uix.boxlayout import BoxLayout as _Box
+            box = _Box(orientation="vertical", spacing=dp(8))
+            img = Image(source=local_path, allow_stretch=True, keep_ratio=True)
+            box.add_widget(img)
+            close_btn = Button(
+                text="关闭", size_hint_y=None, height=dp(44), font_name=FONT_NAME
             )
+            box.add_widget(close_btn)
+            popup = Popup(
+                title="第{}张 · {}".format(idx + 1, name or "照片"),
+                content=box,
+                size_hint=(0.92, 0.92),
+            )
+            close_btn.bind(on_press=lambda *_: popup.dismiss())
             popup.open()
             self.output.text = "已打开原图：{}\n（仅在本机查看，未上传）".format(name)
         except Exception as exc:
