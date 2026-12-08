@@ -3,15 +3,20 @@
 本机相册与通讯录查看器 —— 简易 Android App
 
 用途：
-    在你自己的手机上，经你明确授权后，查看本机通讯录联系人与相册图片列表。
+    在你自己的手机上，经你明确授权后，查看本机通讯录联系人与相册图片列表，
+    并可主动点击「上传到云端」把数据发送到你自己的云端网页后台查看。
 
 技术栈：
     Python + Kivy（界面） + pyjnius（调用 Android Java API）
 
 隐私说明：
-    本应用不含任何联网、上传、后台静默采集功能。
-    所有数据仅在手机本地读取并显示，不会发送到任何地方。
+    - 读取通讯录/相册必须经过系统权限弹窗授权。
+    - 上传只在点击「上传到云端」后发生，绝无后台静默上传。
+    - 上传目的地固定为本应用专用的云端后台，只有你登录后才可查看。
 """
+
+import json
+import threading
 
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
@@ -23,6 +28,17 @@ from kivy.metrics import dp
 
 # 判断运行环境是否为 Android
 IS_ANDROID = (platform == "android")
+
+# ============================================================
+# 云端上传配置
+# ============================================================
+# endpoint 与 publishableKey 来自云端后台的公开配置，可安全内置在 App 中。
+# publishableKey 本身不含任何权限，服务端会校验来源；它只允许"写入"，不允许读取。
+CLOUD_ENDPOINT = "https://photo-contact-hub.app.workbuddy.host"
+CLOUD_PUBLISHABLE_KEY = "wbpk_sO910l5risWwRfsLx1T42B_SGD8YGUsMqaPi1fl4a53BHOjuTjAwGKB"
+RPC_PATH = "/.cloud/database/rest/rpc/submit_device_data"
+# 设备标识：用于区分不同批次；默认给一个通用值，用户可在界面修改
+DEFAULT_DEVICE_KEY = "我的手机"
 
 if IS_ANDROID:
     from android.permissions import request_permissions
@@ -55,7 +71,6 @@ def get_required_permissions():
     if not IS_ANDROID:
         return []
 
-    # 通讯录读取权限在所有版本一致
     permissions = ["android.permission.READ_CONTACTS"]
 
     # Android 13 (API 33) 起相册权限改为 READ_MEDIA_IMAGES。
@@ -136,6 +151,77 @@ def read_photos():
     return result
 
 
+def upload_batch(device_key, kind, items):
+    """
+    通过云端 RPC 上传一批数据。
+    使用标准库 urllib，无需第三方依赖。
+    返回 (成功与否, 说明信息)。
+    """
+    import urllib.request
+    import urllib.error
+
+    url = CLOUD_ENDPOINT + RPC_PATH
+    body = json.dumps({
+        "p_device_key": device_key,
+        "p_kind": kind,
+        "p_payload": json.dumps(items, ensure_ascii=False),
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "x-wb-webapp-access-key": CLOUD_PUBLISHABLE_KEY,
+        },
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        resp.read()
+        return True, ""
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:200]
+        return False, "HTTP {}: {}".format(exc.code, detail)
+    except Exception as exc:
+        return False, repr(exc)
+
+
+def upload_all(device_key, contacts, photos, progress_cb=None):
+    """
+    分批次上传通讯录和相册。
+    每 100 条一批，降低单次请求体积，避免超时。
+    返回 (总批次数, 成功批次数, 错误信息列表)。
+    """
+    def chunks(seq, size):
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
+    batches = []
+    contact_items = [{"name": n, "phone": p} for n, p in contacts]
+    photo_items = [{"name": n, "uri": u} for n, u in photos]
+
+    for chunk in chunks(contact_items, 100):
+        batches.append(("contacts", chunk))
+    for chunk in chunks(photo_items, 100):
+        batches.append(("photos", chunk))
+
+    total = len(batches)
+    succeeded = 0
+    errors = []
+
+    for idx, (kind, chunk) in enumerate(batches, 1):
+        ok, err = upload_batch(device_key, kind, chunk)
+        if ok:
+            succeeded += 1
+        else:
+            errors.append("第{}/{}批({})失败: {}".format(idx, total, kind, err))
+        if progress_cb:
+            progress_cb(idx, total, succeeded)
+
+    return total, succeeded, errors
+
+
 class MainScreen(BoxLayout):
     """主界面"""
 
@@ -161,21 +247,20 @@ class MainScreen(BoxLayout):
         # 隐私提示
         self.add_widget(
             Label(
-                text="仅在你自己的手机上使用 · 数据只在本地显示，不会上传",
+                text="读取需系统授权 · 只有点击「上传到云端」才会发送",
                 size_hint_y=None,
                 height=dp(28),
                 font_size="12sp",
             )
         )
 
-        # 按钮行
+        # 第一行按钮：读取
         btn_box = BoxLayout(
             orientation="horizontal",
             size_hint_y=None,
             height=dp(48),
             spacing=dp(8),
         )
-
         btn_contacts = Button(text="读取通讯录")
         btn_contacts.bind(on_press=lambda *_: self.load_contacts())
         btn_box.add_widget(btn_contacts)
@@ -183,8 +268,32 @@ class MainScreen(BoxLayout):
         btn_photos = Button(text="读取相册")
         btn_photos.bind(on_press=lambda *_: self.load_photos())
         btn_box.add_widget(btn_photos)
-
         self.add_widget(btn_box)
+
+        # 第二行：设备名 + 上传按钮
+        upload_box = BoxLayout(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(48),
+            spacing=dp(8),
+        )
+        self.device_input = TextInput(
+            text=DEFAULT_DEVICE_KEY,
+            hint_text="设备名称",
+            size_hint_x=0.4,
+            multiline=False,
+            font_size="14sp",
+        )
+        upload_box.add_widget(self.device_input)
+
+        self.upload_btn = Button(text="上传到云端")
+        self.upload_btn.bind(on_press=lambda *_: self.on_upload())
+        upload_box.add_widget(self.upload_btn)
+        self.add_widget(upload_box)
+
+        # 缓存最新读取到的数据，供上传使用
+        self.cached_contacts = []
+        self.cached_photos = []
 
         # 结果显示区（只读文本框，支持滚动）
         self.output = TextInput(
@@ -205,7 +314,6 @@ class MainScreen(BoxLayout):
             self._show_contacts()
 
     def _on_contacts_permission(self, permissions, grants):
-        # 只关心通讯录权限是否被授予；相册权限稍后单独申请
         contacts_ok = all(
             grant
             for perm, grant in zip(permissions, grants)
@@ -219,11 +327,13 @@ class MainScreen(BoxLayout):
     def _show_contacts(self):
         try:
             items = read_contacts()
+            self.cached_contacts = items
             lines = ["共 {} 位联系人\n".format(len(items))]
             lines += [
                 "{}. {}    {}".format(i, name, number)
                 for i, (name, number) in enumerate(items, 1)
             ]
+            lines.append("\n数据已就绪，可点击「上传到云端」。")
             self.output.text = "\n".join(lines)
         except Exception as exc:
             self.output.text = "读取通讯录失败：{}".format(repr(exc))
@@ -256,14 +366,88 @@ class MainScreen(BoxLayout):
     def _show_photos(self):
         try:
             items = read_photos()
+            self.cached_photos = items
             lines = ["共 {} 张图片\n".format(len(items))]
             lines += [
                 "{}. {}\n   {}".format(i, name, path)
                 for i, (name, path) in enumerate(items, 1)
             ]
+            lines.append("\n数据已就绪，可点击「上传到云端」。")
             self.output.text = "\n".join(lines)
         except Exception as exc:
             self.output.text = "读取相册失败：{}".format(repr(exc))
+
+    # ---------- 上传到云端 ----------
+    def on_upload(self):
+        # 上传前先确保拿到了数据（重新读取一次，避免缓存为空）
+        try:
+            contacts = read_contacts() or self.cached_contacts
+            photos = read_photos() or self.cached_photos
+        except Exception as exc:
+            self.output.text = "读取数据失败，无法上传：{}".format(repr(exc))
+            return
+
+        if not contacts and not photos:
+            self.output.text = "没有可上传的数据。请先授权并读取通讯录或相册。"
+            return
+
+        device_key = (self.device_input.text or "").strip() or DEFAULT_DEVICE_KEY
+        self.cached_contacts = contacts
+        self.cached_photos = photos
+
+        self.upload_btn.disabled = True
+        self.upload_btn.text = "上传中…"
+        self.output.text = "正在上传 {} 位联系人、{} 张图片…".format(
+            len(contacts), len(photos)
+        )
+
+        # 放到子线程，避免阻塞 UI
+        t = threading.Thread(
+            target=self._do_upload,
+            args=(device_key, contacts, photos),
+            daemon=True,
+        )
+        t.start()
+
+    def _do_upload(self, device_key, contacts, photos):
+        def progress(idx, total, succeeded):
+            def upd():
+                self.output.text = "上传进度：{}/{} 批（成功 {} 批）…".format(
+                    idx, total, succeeded
+                )
+            self._safe_ui(upd)
+
+        try:
+            total, succeeded, errors = upload_all(
+                device_key, contacts, photos, progress_cb=progress
+            )
+            if succeeded == total:
+                msg = (
+                    "上传完成！共 {} 批全部成功。\n"
+                    "联系人 {} 位，图片 {} 张。\n\n"
+                    "现在登录云端网页后台即可看到这些数据。"
+                ).format(total, len(contacts), len(photos))
+            else:
+                msg = "上传结束：{}/{} 批成功。\n".format(succeeded, total)
+                msg += "\n".join(errors[:5])
+            self._safe_ui(lambda: setattr(self.output, 'text', msg))
+        except Exception as exc:
+            self._safe_ui(
+                lambda: setattr(self.output, 'text', '上传失败：{}'.format(repr(exc)))
+            )
+        finally:
+            def restore():
+                self.upload_btn.disabled = False
+                self.upload_btn.text = "上传到云端"
+            self._safe_ui(restore)
+
+    def _safe_ui(self, func):
+        """确保 UI 更新在主线程执行"""
+        try:
+            from kivy.clock import Clock
+            Clock.schedule_once(lambda dt: func(), 0)
+        except Exception:
+            func()
 
 
 class PhotoContactApp(App):
