@@ -25,9 +25,24 @@ from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 from kivy.metrics import dp
+from kivy.core.text import LabelBase
 
 # 判断运行环境是否为 Android
 IS_ANDROID = (platform == "android")
+
+# ------------------------------------------------------------
+# 中文字体：Kivy 默认字体不含中文字形，安卓上会显示成方块。
+# 打包时 simhei.ttf 会作为资源放进 apk，这里注册并全局启用。
+# ------------------------------------------------------------
+import os
+FONT_NAME = "SimHeiCN"
+# 字体与 main.py 同目录；用绝对路径避免安卓工作目录差异导致找不到
+_FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "simhei.ttf")
+try:
+    LabelBase.register(name=FONT_NAME, fn_regular=_FONT_PATH)
+except Exception:
+    # 万一字体加载失败，退回默认字体，不至于崩溃
+    FONT_NAME = "Roboto"
 
 # ============================================================
 # 云端上传配置
@@ -241,6 +256,7 @@ class MainScreen(BoxLayout):
                 height=dp(40),
                 font_size="20sp",
                 bold=True,
+                font_name=FONT_NAME,
             )
         )
 
@@ -251,6 +267,7 @@ class MainScreen(BoxLayout):
                 size_hint_y=None,
                 height=dp(28),
                 font_size="12sp",
+                font_name=FONT_NAME,
             )
         )
 
@@ -261,11 +278,11 @@ class MainScreen(BoxLayout):
             height=dp(48),
             spacing=dp(8),
         )
-        btn_contacts = Button(text="读取通讯录")
+        btn_contacts = Button(text="读取通讯录", font_name=FONT_NAME)
         btn_contacts.bind(on_press=lambda *_: self.load_contacts())
         btn_box.add_widget(btn_contacts)
 
-        btn_photos = Button(text="读取相册")
+        btn_photos = Button(text="读取相册", font_name=FONT_NAME)
         btn_photos.bind(on_press=lambda *_: self.load_photos())
         btn_box.add_widget(btn_photos)
         self.add_widget(btn_box)
@@ -283,10 +300,11 @@ class MainScreen(BoxLayout):
             size_hint_x=0.4,
             multiline=False,
             font_size="14sp",
+            font_name=FONT_NAME,
         )
         upload_box.add_widget(self.device_input)
 
-        self.upload_btn = Button(text="上传到云端")
+        self.upload_btn = Button(text="上传到云端", font_name=FONT_NAME)
         self.upload_btn.bind(on_press=lambda *_: self.on_upload())
         upload_box.add_widget(self.upload_btn)
         self.add_widget(upload_box)
@@ -300,6 +318,7 @@ class MainScreen(BoxLayout):
             readonly=True,
             font_size="14sp",
             hint_text="点击上方按钮查看结果",
+            font_name=FONT_NAME,
         )
         self.add_widget(self.output)
 
