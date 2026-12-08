@@ -632,6 +632,7 @@ class MainScreen(BoxLayout):
         """每帧把一张照片压缩成 base64 存入缓存，供上传用（主线程）。"""
         if self._b64_idx >= len(self.cached_photos):
             Clock.unschedule(self._b64_event)
+            self._b64_event = None  # 生成完成，清空状态，否则上传按钮会被一直拦住
             self._wall_title.text = "—— 相册照片 · 已加载 {} 张，可上传真实图片 ——".format(
                 len(self.cached_photos)
             )
