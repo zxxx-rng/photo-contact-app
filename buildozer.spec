@@ -36,8 +36,8 @@ p4a.branch = develop
 # 只打包 arm64-v8a（覆盖绝大多数现代安卓机），减少构建时间和出错概率
 android.archs = arm64-v8a
 
-# 权限声明：通讯录 + 相册（新旧两种都声明，覆盖不同系统版本）
-android.permissions = android.permission.READ_CONTACTS, android.permission.READ_EXTERNAL_STORAGE, android.permission.READ_MEDIA_IMAGES
+# 权限声明：通讯录 + 相册（新旧两种都声明）+ 联网（上传到云端后台用）
+android.permissions = android.permission.READ_CONTACTS, android.permission.READ_EXTERNAL_STORAGE, android.permission.READ_MEDIA_IMAGES, android.permission.INTERNET
 
 # 是否使用 Kotlin/Java 辅助类（本项目纯 Python，无需）
 android.enable_androidx = 0
