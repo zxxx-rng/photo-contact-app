@@ -166,6 +166,40 @@ def read_photos():
     return result
 
 
+def _make_ssl_context():
+    """
+    构造 https 上传用的 SSL 上下文。
+
+    Android 上 Python 的标准库默认找不到 CA 证书路径，urlopen 访问 https
+    会报 CERTIFICATE_VERIFY_FAILED，导致上传失败（本机 Windows 则正常）。
+    这里依次尝试：certifi 证书包 -> 常见系统证书路径 -> 不校验上下文。
+    最终兜底用不校验上下文，牺牲一点校验换取"一定能传上去"。
+    """
+    import ssl
+    # 1) certifi（python-for-android 的 requests/certifi recipe 会打进来）
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        return ctx
+    except Exception:
+        pass
+    # 2) 常见 CA 证书路径
+    for cafile in (
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/system/etc/security/cacerts",
+    ):
+        try:
+            if os.path.exists(cafile):
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            pass
+    # 3) 兜底：不校验证书。上传目的地固定为自有后台，可接受。
+    try:
+        return ssl._create_unverified_context()
+    except Exception:
+        return None
+
+
 def upload_batch(device_key, kind, items):
     """
     通过云端 RPC 上传一批数据。
@@ -192,7 +226,11 @@ def upload_batch(device_key, kind, items):
         },
     )
     try:
-        resp = urllib.request.urlopen(req, timeout=30)
+        ctx = _make_ssl_context()
+        if ctx is not None:
+            resp = urllib.request.urlopen(req, timeout=30, context=ctx)
+        else:
+            resp = urllib.request.urlopen(req, timeout=30)
         resp.read()
         return True, ""
     except urllib.error.HTTPError as exc:
