@@ -471,6 +471,7 @@ class MainScreen(BoxLayout):
         self.photo_b64_cache = {}
         self._b64_idx = 0
         self._b64_event = None
+        self._b64_fail = []
 
         # 照片墙：真实缩略图，点击看大图
         self._wall_title = Label(
@@ -610,6 +611,7 @@ class MainScreen(BoxLayout):
             self._wall_title.text = "—— 相册照片 · " + msg + " ——"
             # 缩略图完成后，后台逐张生成上传用 base64（供云端后台显示真实照片）
             self._b64_idx = 0
+            self._b64_fail = []
             self._b64_event = Clock.schedule_interval(self._gen_one_b64, 0.05)
             return
         cell, uri, idx = self._thumb_cells[self._thumb_idx]
@@ -633,17 +635,20 @@ class MainScreen(BoxLayout):
         if self._b64_idx >= len(self.cached_photos):
             Clock.unschedule(self._b64_event)
             self._b64_event = None  # 生成完成，清空状态，否则上传按钮会被一直拦住
-            self._wall_title.text = "—— 相册照片 · 已加载 {} 张，可上传真实图片 ——".format(
-                len(self.cached_photos)
-            )
+            msg = "已生成 {} 张图片".format(len(self.photo_b64_cache))
+            if self._b64_fail:
+                msg += "（{} 张失败：{}）".format(len(self._b64_fail), self._b64_fail[0][:40])
+            self._wall_title.text = "—— 相册照片 · " + msg + "，可上传 ——"
             return
         name, uri = self.cached_photos[self._b64_idx]
         try:
             b64, err = photo_to_base64(uri, max_side=320, quality=60)
             if b64:
                 self.photo_b64_cache[uri] = b64
-        except Exception:
-            pass
+            else:
+                self._b64_fail.append(err or "未知错误")
+        except Exception as exc:
+            self._b64_fail.append(repr(exc))
         self._b64_idx += 1
 
     def _open_original(self, idx, *_):
@@ -679,16 +684,22 @@ class MainScreen(BoxLayout):
 
     # ---------- 上传到云端 ----------
     def on_upload(self):
-        # 上传前先确保拿到了数据（重新读取一次，避免缓存为空）
-        try:
-            contacts = read_contacts() or self.cached_contacts
-            photos = read_photos() or self.cached_photos
-        except Exception as exc:
-            self.output.text = "读取数据失败，无法上传：{}".format(repr(exc))
-            return
+        # 关键：必须用「读取相册」时缓存的那份数据，其 uri 与 base64 缓存的 key 一致。
+        # 不能在这里重新 read_photos()，否则 content:// uri 变化会导致图片缓存全部对不上。
+        contacts = self.cached_contacts
+        photos = self.cached_photos
+
+        # 若还没读过数据，尝试读取一次（此时没有图片缓存，只能传路径）
+        if not contacts and not photos:
+            try:
+                contacts = read_contacts() or []
+                photos = read_photos() or []
+            except Exception as exc:
+                self.output.text = "读取数据失败，无法上传：{}".format(repr(exc))
+                return
 
         if not contacts and not photos:
-            self.output.text = "没有可上传的数据。请先授权并读取通讯录或相册。"
+            self.output.text = "没有可上传的数据。请先点「读取通讯录」或「读取相册」。"
             return
 
         device_key = (self.device_input.text or "").strip() or DEFAULT_DEVICE_KEY
@@ -699,6 +710,14 @@ class MainScreen(BoxLayout):
         if photos and self._b64_event is not None:
             self.output.text = "图片正在准备中（{}/{}），请稍等几秒再点上传。".format(
                 len(self.photo_b64_cache), len(photos)
+            )
+            return
+
+        # 生成已结束但缓存为空：说明图片数据没准备好，提示重新读取（避免又传一堆空图）
+        if photos and not self.photo_b64_cache:
+            self.output.text = (
+                "图片数据未就绪（0/{}）。请先点「读取相册」，等照片墙显示"
+                "「已加载 N 张，可上传真实图片」后再点上传。".format(len(photos))
             )
             return
 
